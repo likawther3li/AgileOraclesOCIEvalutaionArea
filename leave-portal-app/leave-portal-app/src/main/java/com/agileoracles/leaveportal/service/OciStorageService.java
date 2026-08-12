@@ -111,4 +111,7 @@ public class OciStorageService {
 
         return client.getObject(request);
     }
+    public String getBucketName() {
+        return bucketName;
+    }
 }

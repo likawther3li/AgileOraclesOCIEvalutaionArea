@@ -1,11 +1,14 @@
 package com.agileoracles.leaveportal.controller;
 
+import com.agileoracles.leaveportal.dto.LeaveFileSummary;
 import com.agileoracles.leaveportal.dto.LeaveResponse;
 import com.agileoracles.leaveportal.model.LeaveRequestRecord;
 import com.agileoracles.leaveportal.repository.LeaveRequestRepository;
-import com.agileoracles.leaveportal.service.LeaveCategorizationService;
 import com.agileoracles.leaveportal.service.OciStorageService;
 import com.oracle.bmc.objectstorage.responses.GetObjectResponse;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -29,17 +32,14 @@ import java.util.Set;
 @RequestMapping("/api/leave")
 public class LeaveController {
 
-    // Core part only - .txt files. (.pdf support is the bonus challenge, not included here.)
-    private static final Set<String> ALLOWED_EXTENSIONS = Set.of("txt");
+    // Bonus: PDF support added alongside the original .txt support.
+    private static final Set<String> ALLOWED_EXTENSIONS = Set.of("txt", "pdf");
 
-    private final LeaveCategorizationService categorizationService;
     private final OciStorageService ociStorageService;
     private final LeaveRequestRepository leaveRequestRepository;
 
-    public LeaveController(LeaveCategorizationService categorizationService,
-                           OciStorageService ociStorageService,
+    public LeaveController(OciStorageService ociStorageService,
                            LeaveRequestRepository leaveRequestRepository) {
-        this.categorizationService = categorizationService;
         this.ociStorageService = ociStorageService;
         this.leaveRequestRepository = leaveRequestRepository;
     }
@@ -56,12 +56,13 @@ public class LeaveController {
 
         if (!ALLOWED_EXTENSIONS.contains(extension)) {
             throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE,
-                    "Unsupported file type: ." + extension + ". Only .txt is supported.");
+                    "Unsupported file type: ." + extension + ". Only .txt and .pdf are supported.");
         }
 
-        String textContent = new String(file.getBytes(), StandardCharsets.UTF_8);
-
-        var categorization = categorizationService.categorize(textContent);
+        // The raw reason text goes straight to the DB. Categorization no longer
+        // happens here — Phase 5's background job reads this column later and
+        // fills leave_category via an LLM call.
+        String textContent = extractText(file, extension);
 
         String username = resolveUsername(authentication);
 
@@ -73,44 +74,77 @@ public class LeaveController {
                 file.getContentType()
         );
 
-        Instant uploadedAt = Instant.now();
+        Instant createdAt = Instant.now();
 
         LeaveRequestRecord record = new LeaveRequestRecord(
                 username,
                 fileName,
-                categorization.category(),
-                categorization.reason(),
-                uploadedAt,
+                textContent,
+                createdAt,
                 uploadResult.objectName(),
-                uploadResult.objectId()
+                uploadResult.objectId(),
+                ociStorageService.getBucketName()
         );
         leaveRequestRepository.save(record);
 
         LeaveResponse response = new LeaveResponse(
                 username,
                 fileName,
-                categorization.category(),
-                categorization.reason(),
-                uploadedAt,
+                null, // leaveCategory — not known yet
+                textContent,
+                createdAt,
                 uploadResult.objectName(),
-                uploadResult.objectId()
+                uploadResult.objectId(),
+                ociStorageService.getBucketName()
         );
 
         return ResponseEntity.ok(response);
     }
 
+    // Phase 4: list — backed by the DB, not a raw OCI listing, and scoped to
+    // the logged-in user only (so Kawther never sees Razan's rows, and vice versa).
     @GetMapping("/files")
-    public ResponseEntity<List<String>> listFiles() {
-        return ResponseEntity.ok(ociStorageService.listObjectNames());
+    public ResponseEntity<List<LeaveFileSummary>> listFiles(Authentication authentication) {
+        String username = resolveUsername(authentication);
+
+        List<LeaveFileSummary> files = leaveRequestRepository
+                .findByUserEmailOrderByCreatedAtDesc(username)
+                .stream()
+                .map(r -> new LeaveFileSummary(
+                        r.getOciObjectName(),
+                        r.getAttachedFilename(),
+                        r.getLeaveCategory(),
+                        r.getUserEmail(),
+                        r.getCreatedAt()
+                ))
+                .toList();
+
+        return ResponseEntity.ok(files);
     }
 
+    // Phase 4: download — looks the object up in the DB first (so we know the
+    // real original filename, and can confirm the caller owns it) before
+    // streaming the bytes back from OCI.
     @GetMapping("/files/{objectName}")
-    public ResponseEntity<InputStreamResource> downloadFile(@PathVariable String objectName) {
+    public ResponseEntity<InputStreamResource> downloadFile(@PathVariable String objectName,
+                                                            Authentication authentication) {
+        String username = resolveUsername(authentication);
+
+        LeaveRequestRecord record = leaveRequestRepository.findByOciObjectName(objectName)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "File not found"));
+
+        if (!record.getUserEmail().equals(username)) {
+            // Same bucket is shared with your peer — this stops you from
+            // downloading each other's files through a guessed object name.
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "This file does not belong to you");
+        }
+
         GetObjectResponse ociResponse = ociStorageService.download(objectName);
 
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .header("Content-Disposition", "attachment; filename=\"" + objectName + "\"")
+                .header("Content-Disposition",
+                        "attachment; filename=\"" + record.getAttachedFilename() + "\"")
                 .body(new InputStreamResource(ociResponse.getInputStream()));
     }
 
@@ -120,6 +154,17 @@ public class LeaveController {
             return "";
         }
         return fileName.substring(dotIndex + 1).toLowerCase(Locale.ROOT);
+    }
+
+    // Bonus: PDF support — extracts plain text from the PDF instead of reading
+    // raw bytes as UTF-8 (which would produce garbage for a binary PDF file).
+    private String extractText(MultipartFile file, String extension) throws IOException {
+        if ("pdf".equals(extension)) {
+            try (PDDocument document = Loader.loadPDF(file.getBytes())) {
+                return new PDFTextStripper().getText(document);
+            }
+        }
+        return new String(file.getBytes(), StandardCharsets.UTF_8);
     }
 
     private String resolveUsername(Authentication authentication) {
